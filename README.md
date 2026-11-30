@@ -2,7 +2,7 @@
 
 Transmit Dante audio over a wireless bridge.
 
-> **Status:** working prototype, tested once in the field. The software is not packaged yet; this document explains how it works and what's coming. See the [roadmap](#roadmap).
+> **Status:** This repository documents the hand-built prototype. It has since become [Virgil](https://github.com/BRCook/dante-virgil), which sets all of this up and runs it for you. Building Virgil taught me a few things the prototype got wrong; see [What Virgil Changed](#what-virgil-changed).
 
 > [!NOTE]
 > This project is AI-assisted.
@@ -25,6 +25,21 @@ I have wireless Dante **working** between a Behringer Wing Rack and a Wing Compa
 The Cambium V1000 is the only radio I know works because it's the only one I own that works. Other radios are untested, but I'm confident there exist other wireless bridges that will work; see [Radios](#radios).
 
 I have no idea if *your* console with *your* Dante card will work. I imagine it probably will (with the application of a sufficient amount of suffering), but you can safely assume that everything here applies solely to my Wing consoles on my Cambium bridge and nothing else. Feel free to experiment and get back to me, though.
+
+## What Virgil Changed
+
+Virgil is what I called the pre-packaged, production-ready software built on the foundation of the experiments in this repo. In the process of making Virgil, I found a few things I originally got wrong:
+
+- **chrony keeps at most 64 samples per source.** `maxsamples 256` never did anything. What I ended up using to steady the follower is `filter 8`, which merges every eight measurements into one sample: the estimate of the leader's rate went from about ±1.1 ppm to ±0.1 ppm. See [Keeping the Boxes in Step](#keeping-the-boxes-in-step).
+- **The PHC follows the system clock within a few microseconds,** not 100. See [Getting the Time to Console B](#getting-the-time-to-console-b).
+- **AES67 mode isn't required.** [My fork of netaudio](https://github.com/BRCook/netaudio) turns on the Wing's native PTPv2. See [AES67 Mode Is Required](#aes67-mode-is-required).
+- **The Intel i226 works** with the stock `igc` driver, and holds at least two transmit timestamps at once. See [One PTP Process per NIC](#one-ptp-process-per-nic).
+- **Console B's bursts of late packets are gone.** In Virgil's latest soak test, neither console had a single late packet. See [Residual Glitches on Console B](#residual-glitches-on-console-b).
+- **Packet rate was never the limit.** The V1000's E2E controller stalls the link every two seconds. With it off, 64 channels each way run at 16 frames per packet. See [Packet Rate](#packet-rate).
+- **Latency is much lower.** Virgil runs at a 3 ms receive latency, with arrival around 1.2–1.3 ms, and under 2 ms 99% of the time. See [Latency](#latency).
+- **Everything on the [Roadmap](#roadmap) is done,** in Virgil: elections, automatic trim, packages, logging and graphs.
+
+The rest of this document describes the prototype as it was, with notes where Virgil does better.
 
 ## Required Reading
 
@@ -115,6 +130,9 @@ The Clock Box plugs straight into one of the console's ethernet ports, with the 
 Dante's own clock runs on PTPv1, and the Wing's Dante card will only follow a PTPv2 grandmaster with **AES67 mode** turned on; see [AES67 Mode Is Required](#aes67-mode-is-required).
 
 > [!NOTE]
+> AES67 mode isn't required after all: [my fork of netaudio](https://github.com/BRCook/netaudio) turns on the Wing's native PTPv2.
+
+> [!NOTE]
 > I use the internal Dante module on my Wing consoles. That means control data *and* Dante audio are on the same network. If you use a Dante expansion card, you can simply use one port for the Clock Box and the other to connect to a managed switch.
 
 ### Keeping the Boxes in Step
@@ -128,12 +146,15 @@ Clock Box B runs chrony as a client of Clock Box A. Most of the work is in filte
 | `minpoll 0 maxpoll 0`          | Sends one request per second.                                                                                                    |
 | `xleave`                       | Interleaved mode: Clock Box A reports when each reply *actually* left, rather than when it was *about to* leave.                 |
 | `maxdelayquant 0.25`           | Keeps only samples whose round trip was in the fastest 25%, and throws out the rest.                                             |
-| `minsamples 64 maxsamples 256` | Estimates Clock Box A's rate from several minutes of samples instead of a few seconds.                                           |
+| `minsamples 64 maxsamples 256` | Estimates Clock Box A's rate from several minutes of samples instead of a few seconds. (But see the note below the table.)       |
 | `corrtimeratio 20`             | Spreads each correction over a longer period, so the clock's rate changes more gently.                                           |
 | `maxslewrate 10`               | Limits how fast chrony may slew the clock to 10 ppm.                                                                             |
 | `makestep 0.001 -1`            | Steps the clock if the offset is ever more than 1 ms (for example, if Clock Box A reboots and comes back with a different time). |
 
 With these settings, Clock Box B's system clock stays within 10–25 µs of Clock Box A's (median). This is how the two consoles can agree what time it is.
+
+> [!NOTE]
+> chrony keeps at most 64 samples per source: it turns out `maxsamples 256` did nothing. The history therefore only covered a minute or so of measurements. Virgil uses `minsamples 64 maxsamples 64 filter 8` instead. `filter 8` merges every eight measurements into one sample, and thus the 64 samples span about eight minutes.
 
 ### Getting the Time to Console B
 
@@ -142,6 +163,9 @@ chrony steers Clock Box B's *system* clock, but Console B follows Clock Box B's 
 With its default settings, that servo is *very* aggressive. Every time chrony made one of its small corrections to the system clock, `phc2sys` copied it onto the PHC within a second or two, and Console B saw its leader's rate jump by 2–3 ppm at a time. That was enough to make Console B lose lock every few minutes.
 
 The fix was to make `phc2sys` much gentler (`-P 0.03 -I 0.0005`, against defaults of `0.7` and `0.3`), so it follows the system clock's average rate over about 30 seconds and ignores the short-term wobble. As a result, the PHC lags the system clock by up to about 100 µs. That's a small slice of a 5 ms buffer, but Console B only ever sees its leader's rate change gradually, so it can easily compensate.
+
+> [!NOTE]
+> With chrony's `filter 8`, the system clock itself is steady, and the PHC stays within a few microseconds of it. Virgil also runs `phc2sys` with `-S 0.001 -F 0`: it only ever steps the PHC when its error is more than 1 ms, including on its first update.
 
 ### Keeping PTP Off the Link
 
@@ -191,6 +215,9 @@ Here's what I used to make it work. This is a test setup and in no way represent
 
 The RTL8126 on the Framework Desktop works, but the included driver didn't allow hardware timestamping (why???). Instead, I used a patched driver directly from Realtek, which exposed a single transmit timestamp slot (see [One PTP Process per NIC](#one-ptp-process-per-nic)). An Intel i210 or i226 *should* work with the stock kernel driver, but I don't have one to check for sure.
 
+> [!NOTE]
+> Virgil's Clock Boxes use the Intel i226, and it works with the stock `igc` driver.
+
 ## Known Limitations and Quirks
 
 ### AES67 Mode Is Required
@@ -201,11 +228,17 @@ The card reports four PTP ports (v1 and v2, each multicast and unicast); AES67 m
 
 Your audio flows are still ordinary Dante flows. The only cost is that **AES67 mode requires 48 kHz**.
 
+> [!NOTE]
+> [My fork of netaudio](https://github.com/BRCook/netaudio) can turn on the Wing's native PTPv2, without AES67 mode. Virgil does this for you.
+
 ### Plug Each Clock Box Straight into Its Console
 
 Clock Box A first sat behind a router. Ping through the router looked clean, but Console A occasionally lost lock, with its clock jumping by up to 85 ppm. Plugging the Clock Box straight into the console's second Dante port fixed it. I don't know why the router was misbehaving. I will be adding a switch to make the whole topology more like router-on-a-stick; maybe then the two Clock Boxes can be connected to the switches instead of the router. We'll see.
 
 If you have to put a switch between a Clock Box and its console, its multicast handling is *your* problem and I leave it to you to dig through Dante's documentation on how to get it working.
+
+> [!NOTE]
+> Yeah, I have no idea why this was broken, but it's not broken anymore and using switches seems to be fine for me now. The fix was one of the million other changes I made during Virgil's development so I probably misconfigured something initially and fixed it by accident later. Multicast handling is still your problem, though.
 
 ### Packet Rate
 
@@ -221,6 +254,9 @@ Stuffing more audio into each packet fixed it, at the cost of some latency:
 | 64                | 48                | 3.6 ms avg, 4.8 ms max, 0% loss  | Stable              |
 | 64                | 64                | 3.6 ms avg, 4.4 ms max, 0% loss  | Stable (what I run) |
 
+> [!NOTE]
+> Packet rate was never the real limit. The V1000's onboard E2E controller pauses forwarding for 4–7 ms roughly every two seconds, and the more packets the link carries, the bigger the queue each pause leaves behind. With the controller off, multicast works flawlessly. I now run 64 channels each way as four 16-channel multicast flows at 16 frames per packet: 0.33 ms of audio per packet. (16-channel flows are beyond standard Dante's 8, but work between two Wings.) Running the radios without a controller takes a nontrivial amount of configuration, however.
+
 Set it on each device with [netaudio](https://pypi.org/project/netaudio/), **then remove and re-add every subscription**! Existing flows keep their old packet size and will not automatically update.
 
 ```
@@ -233,11 +269,17 @@ At 64 frames, each packet holds 1.33 ms of audio. Dropping to 48 frames gives 0.
 
 Five milliseconds is the lowest receive latency I find to be realistic here, given 1.7–2.5 ms typical arrival and occasional peaks of 3.5 ms. That's fine for FOH, but a monitor mix made at FOH crosses the link twice, so the performers hear roughly 11–12 ms plus processing. That may be a problem for in-ears. I haven’t tested the audio path without the router in it, and since the router was already disturbing PTP under load, it may be adding delay to the audio too. Once I replace it with a proper switch, we’ll see if some of that latency can be recovered. Dropping to 4 ms might be possible, but I'm pessimistic about achieving 3 ms.
 
+> [!NOTE]
+> With Virgil, on my current network, the receive latency is down to **3 ms**. Arrival sits around 1.2–1.3 ms, and under 2 ms 99% of the time, with a round trip across the link of about 0.7 ms.
+
 But still, come on. It's *wireless freaking Dante*. Let's not get caught up in the extra millisecond or two. This is only the first attempt.
 
 ### One PTP Process per NIC
 
 The RTL8126 NIC I used can only hold one pending transmit timestamp at a time; a second request is ignored, and `ptp4l` faults with "timed out while polling for tx timestamp". Two PTP processes on one NIC will fight each other constantly. Run one grandmaster process per Clock Box. (chrony uses software timestamps, so it doesn't compete.)
+
+> [!NOTE]
+> The Intel i226 holds at least two transmit timestamps at once, and ptp4l can share it. Virgil measures how many a NIC can hold before relying on it.
 
 ### Clock Trim
 
@@ -245,9 +287,15 @@ Clock Box A's PHC runs free, so the whole system runs at Clock Box A's crystal r
 
 Trimming Clock Box A's PHC rate by hand (`phc_ctl /dev/ptp0 freq 21500`, set at every boot) brought both consoles to within a few ppm of their natural rate, and the lock losses stopped. The consoles report how hard they're pulling (`clock_frequency_offset_parts_per_billion` in `netaudio -j clock`), so this can be automated; see [Roadmap](#roadmap).
 
+> [!NOTE]
+> Virgil does this automatically: the leader averages the consoles' frequency offsets over five minutes, and moves its trim towards an average of 0 ppm.
+
 ### Residual Glitches on Console B
 
 Console B follows a *steered* clock, and Console A follows a free-running one, so Console B's clock is never quite as clean. In soak tests, Console B saw roughly 20 short bursts of late packets per hour, usually 2–3 packets per flow (a few milliseconds of audio). Console A saw none. The bursts hit nearly every flow at once, so they come from Clock Box B's steering, not the radio. They were not audible during the show, and smoothing Clock Box B further is ongoing work. These can probably be avoided entirely with some tweaking.
+
+> [!NOTE]
+> These issues were indeed avoided with some tweaking. The fix ended up being a combination of `filter 8`, gentle `phc2sys` settings, different network gear, and disabling the E2E controller on the V1000s.
 
 ### Radios
 
@@ -258,12 +306,17 @@ Console B follows a *steered* clock, and Console A follows a free-running one, s
 ## Failure Behaviour
 
 - **Cold start.** Allow about 30 minutes after power-on before relying on the Clock Boxes. Audio usually passes within a minute or two of the link coming up, but Clock Box B's steering takes a while to settle fully, so there may be some audio hiccups while the clock gets itself lined up. The actual time it takes will depend on how long your radios, switches, etc. need to boot.
+
+  > With Virgil, audio returns about 2 minutes after the Clock Boxes start, the follower's clock settles in about 4 minutes, and the trim settles in about 25 minutes.
 - **A Clock Box reboots.** The console attached to the Clock Box runs on its own oscillator in the meantime, which in my tests drifted by roughly 2 ms every 90 seconds relative to the other side. That's not horrifying but it's not *good*. Before serving time again, the returning Clock Box takes its time from the other Clock Box (`chronyd -q`), sets its PHC, and only then starts `ptp4l`, so the console sees at most a brief blip. Clock Box B serves its console about 35 seconds after boot. This may cause audio hiccups once the console finds and follows the returned Clock Box.
 - **The radio drops.** You're screwed. Your cable has essentially been cut. The Clock Boxes can't talk to each other and audio is no longer flowing (obviously). The Clock Boxes will drift along until they can sync up again. In my tests, after a 4-minute outage, the two sides were about 0.15 ms apart, and audio resumed about 20 seconds after the link returned. The V1000 I used takes about 4 minutes to boot up, so you must absolutely protect its power source or you're looking at a *long* outage.
 - **A console's cable is pulled.** You're slightly less screwed. Audio is going to stop passing until the link returns, but once the cable is plugged back in you can expect clock sync and audio back within 10 seconds. Unless, of course, you use separate ports for the Clock Box and your uplink; in that case, unplugging the Clock Box won't do much. The console will drift slowly, but it will re-lock within a few seconds of the Clock Box being plugged back in.
 - **Patching.** Adding subscriptions briefly disturbs the receiving console's clock. Don't edit any Dante subscriptions during the show if you can help it.
 
 ## Roadmap
+
+> [!NOTE]
+> All of this is done, in [Virgil](https://github.com/BRCook/dante-virgil): identical software on every Clock Box, elections, automatic trim, Debian packages, and logging, graphs and summaries for soak testing. I've left the list below as it was.
 
 The prototype uses a fixed leader/follower pair. The goal is a single program that's identical on every Clock Box. Here are things I want to do:
 
